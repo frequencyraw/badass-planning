@@ -1,0 +1,86 @@
+# Relais BadAss — tourne sur les serveurs de GitHub, toutes les 15 min (indépendant du Mac).
+# Archive les messages du canal client (programmes validés, événements, demandes) sur la
+# branche « relais », CHIFFRÉS avec la clé publique du Mac (seul le Mac peut les lire).
+# ntfy ne garde les messages que 12 h : si le Mac reste éteint plus longtemps, il les
+# retrouve ici en se rallumant -> aucune demande du client n'est perdue.
+# Fichier généré par GoodAss/admin/en_ligne.py — modifier relais_github.yml, pas cette copie.
+name: Relais BadAss (messages du client)
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: relais
+  cancel-in-progress: false
+jobs:
+  relais:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Archive chiffrée des nouveaux messages
+        env:
+          TOPIC: badass-tcho-3d97b46b9fb2e13982cd
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PUB: |
+            -----BEGIN PUBLIC KEY-----
+            MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEA1t+AtbBLvuw65KQOW8lY
+            sdU7IadqrqFkVTcvENuCGToVIwLwqF6eX4L/TK/a3fvhXaOH6MqsqUmgqsX992hS
+            pBT1DqxP/N/Atd8xUhClHEAYWb3vKsug/Zhi2C9CEQOUa5A0/wPueQx8f5zTWBqY
+            w8bOCfJsx+T81zltA/i18S+CqboRpF4+CnBkEtsw6K0Swc9/t4UkqSX3iIgIqEti
+            k/hhvXCwoRNIymJLWlbfZvjV+xHre/QgWCqym5tIupwFxxxK55JOdsrItDZe34vx
+            9ITYJh2v0xjI5d02Z3kV9FL8+iDa2NNYMFM6elHRfBnhZre3iJz/3WLi9w0LCICD
+            L8sf7BJZ4jzn55y4Q+rxwPuNoR6AfbXMrT4f9+eCsD8HxbOg8oMD7wH0rspZfTkr
+            tIcsnyY9RIb93/RBFJ4WaqQ3dgGZnFkB4jIwkrTZLYDZLLWKPMXkPmhCo2WtCuBk
+            KGNfGKUbHOS8j3TmXHtm7V8u2rf9iQmuvFiSWiMqxYwjAgMBAAE=
+            -----END PUBLIC KEY-----
+        run: |
+          set -e
+          URL="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          if ! git clone -q --depth 1 --branch relais "$URL" r 2>/dev/null; then
+            mkdir r && cd r && git init -q -b relais && git remote add origin "$URL" && cd ..
+          fi
+          cd r
+          printf '%s\n' "$PUB" > /tmp/pub.pem
+          python3 - <<'PY'
+          import base64, json, os, subprocess, time, urllib.request
+          idx = json.load(open("index.json")) if os.path.exists("index.json") else {"messages": []}
+          connus = {m["id"] for m in idx["messages"]}
+          brut = urllib.request.urlopen("https://ntfy.sh/%s/json?poll=1&since=12h" % os.environ["TOPIC"], timeout=30).read().decode()
+          os.makedirs("m", exist_ok=True)
+          n = 0
+          for l in brut.splitlines():
+              ev = json.loads(l)
+              if ev.get("event") != "message" or ev["id"] in connus:
+                  continue
+              msg = (ev.get("message") or "").encode("utf-8")
+              cle, iv = os.urandom(32), os.urandom(16)
+              ct = subprocess.run(["openssl", "enc", "-aes-256-cbc", "-K", cle.hex(), "-iv", iv.hex()],
+                                  input=msg, capture_output=True, check=True).stdout
+              ek = subprocess.run(["openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey", "/tmp/pub.pem"],
+                                  input=cle + iv, capture_output=True, check=True).stdout
+              json.dump({"id": ev["id"], "time": ev["time"], "k": base64.b64encode(ek).decode(),
+                         "d": base64.b64encode(ct).decode()}, open("m/%s.json" % ev["id"], "w"))
+              idx["messages"].append({"id": ev["id"], "time": ev["time"]})
+              n += 1
+          limite = time.time() - 30 * 86400          # on garde 30 jours
+          vieux = [m for m in idx["messages"] if m["time"] < limite]
+          for m in vieux:
+              try:
+                  os.remove("m/%s.json" % m["id"])
+              except OSError:
+                  pass
+          idx["messages"] = [m for m in idx["messages"] if m["time"] >= limite]
+          if n or vieux or not os.path.exists("index.json"):   # pas de commit inutile
+              idx["maj"] = int(time.time())
+              json.dump(idx, open("index.json", "w"), indent=0)
+          print("%d nouveau(x) message(s) archivé(s), %d au total" % (n, len(idx["messages"])))
+          PY
+          git config user.name "Relais BadAss"; git config user.email "relais@badass.local"
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -q -m "relais $(date -u +%FT%TZ)"
+            git push -q origin HEAD:relais
+          fi
