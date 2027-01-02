@@ -1,0 +1,110 @@
+# Veilleur BadAss — tourne sur les serveurs de GitHub (indépendant du Mac).
+# Matin (11h05-11h55) : le Mac a-t-il fait le passage de 11h (affiches du jour) ?
+# Soir (18h05-18h55) : le Mac a-t-il fait le contrôle des affiches de DEMAIN ?
+# Données : board/statut.json, publié par le Mac. Sinon : UNE notification sur le téléphone
+# (app ntfy). Plusieurs déclenchements car GitHub peut retarder une tâche planifiée ;
+# l'historique du canal évite les doublons. Jamais en échec -> aucun e-mail GitHub.
+# Fichier généré par GoodAss/admin/en_ligne.py — modifier veille_github.yml, pas cette copie.
+name: Veille BadAss (affiches faites a 11h ?)
+on:
+  schedule:
+    - cron: "5-55/5 9,10 * * *"   # matin : 11h05-11h55 heure d'été ET d'hiver (filtré dans le script)
+    - cron: "5-55/5 16,17 * * *"  # veille : 18h05-18h55 (affiches de DEMAIN)
+  workflow_dispatch:
+    inputs:
+      simuler_mac_eteint:
+        description: "Test : faire comme si le Mac n'avait pas tourné"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: veille
+  cancel-in-progress: false
+jobs:
+  veille:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Le Mac a-t-il fait les affiches du jour ?
+        env:
+          TOPIC: badass-alerte-664cfd95ef07
+          SIMULER: ${{ inputs.simuler_mac_eteint }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request, datetime as d
+          from zoneinfo import ZoneInfo
+          now = d.datetime.now(ZoneInfo("Europe/Paris"))
+          test = os.environ.get("SIMULER") == "true"
+          hm = (now.hour, now.minute)
+          if test:
+              creneau = "matin"
+          elif (11, 5) <= hm < (12, 0):
+              creneau = "matin"
+          elif (18, 5) <= hm < (19, 0):
+              creneau = "soir"
+          elif os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
+              creneau = "soir" if now.hour >= 18 else "matin"
+          else:
+              print("Hors créneau (%s à Paris)." % now.strftime("%Hh%M")); sys.exit(0)
+          try:
+              s = json.load(open("board/statut.json"))
+          except Exception:
+              s = {}
+          auj = now.date().isoformat()
+          demain = (now.date() + d.timedelta(days=1)).isoformat()
+          topic = "https://ntfy.sh/" + os.environ["TOPIC"]
+          def fmt(x):
+              return (x[8:10] + "/" + x[5:7] + " à " + x[11:16].replace(":", "h")) if x else "inconnu"
+          if creneau == "matin":
+              vus = [x for x in (s.get("drinkfoot_le", ""), s.get("vu_le", "")) if x]
+              dernier = "" if test else (max(vus) if vus else "")
+              print("Dernier signe de vie :", dernier or "inconnu")
+              if dernier[:10] == auj and dernier[11:16] >= "10:30":
+                  print("OK : le Mac a fait son passage."); sys.exit(0)
+              titre = "BadAss : Mac pas allumé à 11h"
+              msg = ("Affiches du jour pas faites : le Mac n'a pas tourné à 11h (dernier passage : %s). "
+                     "Allume-le (branché) : tout se lance tout seul." % fmt(dernier))
+          else:
+              v = s.get("veille_le", "")
+              print("Contrôle de 18h du Mac :", v or "aucun")
+              if v[:10] == auj and v[11:16] >= "17:30":
+                  print("OK : le Mac a fait le contrôle de la veille (il prévient lui-même s'il manque un visuel)."); sys.exit(0)
+              c = (s.get("couverture") or {}).get(demain) or {}
+              detail = ""
+              if c:
+                  detail = " Demain : %d match(s) au programme" % c.get("prevus", 0)
+                  if c.get("manquants"):
+                      detail += ", SANS affiche : " + ", ".join(c["manquants"])
+                  detail += " (infos du %s)." % fmt(s.get("maj", ""))
+              titre = "BadAss : contrôle de 18h pas fait"
+              msg = ("Le Mac est éteint : les visuels de demain n'ont pas été vérifiés (dernier passage : %s).%s "
+                     "Allume-le ce soir." % (fmt(max([x for x in (s.get("vu_le", ""), s.get("drinkfoot_le", "")) if x] or [""])), detail))
+          if test:
+              msg = "[TEST] " + msg
+          else:
+              # un seul message par créneau et par jour
+              try:
+                  hist = urllib.request.urlopen(topic + "/json?poll=1&since=3h", timeout=20).read().decode()
+                  for l in hist.splitlines():
+                      ev = json.loads(l)
+                      if ev.get("event") == "message" and ev.get("title") == titre \
+                         and "[TEST]" not in ev.get("message", "") \
+                         and d.datetime.fromtimestamp(ev["time"], ZoneInfo("Europe/Paris")).date() == now.date():
+                          print("Déjà prévenu."); sys.exit(0)
+              except SystemExit:
+                  raise
+              except Exception as e:
+                  print("historique ntfy illisible :", e)
+          corps = json.dumps({"topic": os.environ["TOPIC"], "title": titre, "message": msg,
+                              "priority": 4, "tags": ["warning"]}).encode("utf-8")
+          for essai in range(3):
+              try:
+                  urllib.request.urlopen(urllib.request.Request("https://ntfy.sh", data=corps, method="POST",
+                                         headers={"Content-Type": "application/json"}), timeout=20).read()
+                  print("Alerte envoyée :", msg); break
+              except Exception as e:
+                  print("ntfy :", e)
+          sys.exit(0)   # jamais en échec : pas d'e-mail GitHub, seulement la notification
+          PY
